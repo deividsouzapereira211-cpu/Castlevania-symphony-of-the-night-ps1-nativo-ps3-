@@ -3,3 +3,11 @@ build/
 *.elf
 *.self
 *.pkg
+# NAO suba para o GitHub: sao do jogo (copyright) ou derivados dele
+disc/
+*.bin
+*.ecm
+*.iso
+ps1rt/source/exe_gen_*.cpp
+build_test/
+__pycache__/

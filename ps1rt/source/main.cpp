@@ -99,6 +99,8 @@ void blit_scale(Bitmap *bitmap, u32 dstX, u32 dstY, u32 srcX, u32 srcY, u32 w, u
 #include "gp0.h"
 #include "ps1mem.h"
 #include "mips_gen.h"
+#include "ps1run.h"
+#include "ps1log.h"
 
 #define SCR_W 320
 #define SCR_H 240
@@ -139,6 +141,61 @@ static u16 read_pad2(void) {
   return m;
 }
 
+
+// ---------------------------------------------------------------- modo disco (runtime v3)
+#define TICKS_PER_FRAME 400000
+
+static char g_dir[256] = ".";
+
+// procura a pasta que tem disc/SLUS_000.67 (USRDIR do app, pasta do executavel, pendrive, pasta atual)
+static bool find_dir(const char *argv0) {
+  char cand[4][256];
+  int n = 0;
+  if (argv0 && argv0[0] == '/') {
+    strncpy(cand[n], argv0, 255); cand[n][255] = 0;
+    char *sl = strrchr(cand[n], '/');
+    if (sl) { *sl = 0; n++; }
+  }
+  strcpy(cand[n++], "/dev_hdd0/game/PS1RT0001/USRDIR");
+  strcpy(cand[n++], "/dev_usb000/ps1rt");
+  strcpy(cand[n++], ".");
+  for (int i = 0; i < n; i++) {
+    char p[320];
+    snprintf(p, sizeof(p), "%s/disc/SLUS_000.67", cand[i]);
+    FILE *f = fopen(p, "rb");
+    if (f) { fclose(f); strcpy(g_dir, cand[i]); return true; }
+  }
+  strcpy(g_dir, cand[0]);
+  return false;
+}
+
+static uint8_t *read_whole(const char *path, size_t *size) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  fseek(f, 0, SEEK_END);
+  long n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (n <= 0) { fclose(f); return NULL; }
+  uint8_t *buf = (uint8_t *)malloc((size_t)n);
+  if (buf && fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); buf = NULL; }
+  fclose(f);
+  if (buf) *size = (size_t)n;
+  return buf;
+}
+
+// copia a area de video ativa (definida pelo jogo via GP1) para o bitmap 320x240, centralizada
+static void present_vram(u32 *pix) {
+  int w = gpu_disp_w > SCR_W ? SCR_W : gpu_disp_w;
+  int h = gpu_disp_h > SCR_H ? SCR_H : gpu_disp_h;
+  int ox = (SCR_W - w) / 2, oy = (SCR_H - h) / 2;
+  memset(pix, 0, SCR_W * SCR_H * 4);
+  if (!gpu_disp_on) return;
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++)
+      pix[(oy + y) * SCR_W + ox + x] =
+          to_argb(gpu_vram[((gpu_disp_y + y) & 511) * VRAM_W + ((gpu_disp_x + x) & 1023)]);
+}
+
 int main(int argc, const char *argv[])
 {
   void *host_addr = memalign(1024*1024, HOST_SIZE);
@@ -152,6 +209,59 @@ int main(int argc, const char *argv[])
   rsxAddressToOffset(pix, &off);
   Bitmap screen;
   screen.width = SCR_W; screen.height = SCR_H; screen.offset = off;
+
+
+  // ---- modo disco: roda o SLUS_000.67 recompilado (se a pasta disc/ existir) ----
+  bool have_disc = find_dir(argc > 0 ? argv[0] : NULL);
+  {
+    char lp[320];
+    snprintf(lp, sizeof(lp), "%s/ps1rt.log", g_dir);
+    ps1_log_open(lp);
+    ps1_log("ps1rt v3 | pasta: %s | disc/SLUS_000.67: %s", g_dir, have_disc ? "encontrado" : "NAO encontrado (rodando o autoteste)");
+  }
+  if (have_disc) {
+    char ep[320];
+    snprintf(ep, sizeof(ep), "%s/disc/SLUS_000.67", g_dir);
+    size_t exe_size = 0;
+    uint8_t *exe = read_whole(ep, &exe_size);
+    gp0_reset();
+    ps1_mem_reset();
+    bool ok = exe && ps1_boot_exe(exe, exe_size);
+    if (!ok) ps1_log("[BOOT] falhou ao carregar %s", ep);
+    free(exe);
+    setRenderTarget(curr_fb);
+    running = 1;
+    while (running) {
+      sysUtilCheckCallback();
+      u16 pad = read_pad2();
+      ps1_set_pad(pad);
+      if (!(pad & PS1_SELECT) && !(pad & PS1_START)) running = 0;
+      if (ok && !ps1_finished()) ps1_run_slice(TICKS_PER_FRAME);
+      ps1_vblank();
+      present_vram(pix);
+      // faixa no topo: verde = rodando, vermelha = parou (veja ps1rt.log)
+      u32 bar = (ok && !ps1_finished()) ? 0xFF00C800 : 0xFFE00000;
+      for (int y = 0; y < 4; y++) for (int x = 0; x < SCR_W; x++) pix[y * SCR_W + x] = bar;
+      rsxSetClearColor(context, 0x000000);
+      rsxSetClearDepthStencil(context, 0xffff);
+      rsxClearSurface(context, GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B | GCM_CLEAR_A | GCM_CLEAR_S | GCM_CLEAR_Z);
+      rsxSetBlendFunc(context, GCM_SRC_ALPHA, GCM_ONE_MINUS_SRC_ALPHA, GCM_SRC_ALPHA, GCM_ONE_MINUS_SRC_ALPHA);
+      rsxSetBlendEquation(context, GCM_FUNC_ADD, GCM_FUNC_ADD);
+      rsxSetBlendEnable(context, GCM_TRUE);
+      int sc = display_height / SCR_H;
+      if (sc < 1) sc = 1;
+      if (sc > 3) sc = 3;
+      blit_scale(&screen, display_width / 2, display_height / 2, 0, 0, SCR_W, SCR_H, (float)sc);
+      flip();
+      frame_cnt++;
+      if (frame_cnt % 120 == 0) ps1_log_flush();
+      if (frame_cnt % 600 == 0) ps1_runtime_stats();
+    }
+    ps1_runtime_stats();
+    ps1_log_summary();
+    printf("ps1rt finished...\n");
+    return 0;
+  }
 
   gp0_reset();
   ps1_mem_reset();
@@ -205,63 +315,4 @@ int main(int argc, const char *argv[])
   }
   printf("ps1rt finished...\n");
   return 0;
-}
-
-
-// =================================================================
-// MOTOR DE EXECUÇÃO HÍBRIDO - TRANSICAO NATIVA / INTERPRETADOR
-// =================================================================
-extern "C" void execute_recompiled_block(uint32_t pc);
-extern "C" void ps1_execute_single_instruction_interpreter();
-
-void ps1_core_hybrid_loop() {
-    // Ponto de entrada padrao do SotN apos o boot
-    if (ps1_cpu_regs.pc == 0) {
-        ps1_cpu_regs.pc = 0x80010DFC;
-        ps1_cpu_regs.interpreter_mode = false;
-    }
-
-    while (true) {
-        if (!ps1_cpu_regs.interpreter_mode) {
-            // Roda os blocos traduzidos estaticamente a velocidade maxima no PPE do PS3
-            execute_recompiled_block(ps1_cpu_regs.pc);
-        } else {
-            // Fallback: assume o controle ciclo a ciclo para o DRA.BIN e overlays
-            ps1_execute_single_instruction_interpreter();
-            
-            // Condicao de retorno automatico para o binario nativo estavel
-            if (ps1_cpu_regs.pc >= 0x80010000 && ps1_cpu_regs.pc <= 0x8009FFFF) {
-                ps1_cpu_regs.interpreter_mode = false;
-            }
-        }
-        
-        // Mantem o blit de video ativo na proporcao 4:3 clássica do SotN
-        if (ps1_gpu_check_vblank()) {
-            ps1_gpu_blit_to_rsx_1080p();
-        }
-    }
-}
-
-
-#include <sys/time_util.h>
-
-// Controladores de tempo para cravar 60 FPS
-#define TIME_PER_FRAME_MS (1000 / 60) // ~16.66ms por quadro
-
-void ps1_wait_for_next_frame() {
-    static uint64_t last_frame_time = 0;
-    uint64_t current_time = sys_time_get_system_time() / 1000; // Converte para milissegundos
-
-    if (last_frame_time == 0) {
-        last_frame_time = current_time;
-        return;
-    }
-
-    uint64_t elapsed = current_time - last_frame_time;
-    if (elapsed < TIME_PER_FRAME_MS) {
-        // Faz o PPE do PS3 dormir o tempo restante exato para cravar 60 FPS
-        sys_timer_usleep((TIME_PER_FRAME_MS - elapsed) * 1000);
-    }
-    
-    last_frame_time = sys_time_get_system_time() / 1000;
 }

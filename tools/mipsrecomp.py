@@ -70,6 +70,11 @@ def assemble(src, base):
             w = (reg(a[0]) << 11) | (16 if m == "mfhi" else 18)
         elif m in ("mthi", "mtlo"):
             w = (reg(a[0]) << 21) | (17 if m == "mthi" else 19)
+        elif m == "syscall":
+            w = 0x0000000C
+        elif m in ("mfc2", "cfc2", "mtc2", "ctc2"):
+            rsf = {"mfc2": 0, "cfc2": 2, "mtc2": 4, "ctc2": 6}[m]
+            w = (18 << 26) | (rsf << 21) | (reg(a[0]) << 16) | (reg(a[1]) << 11)
         elif m in ("mfc0", "mtc0"):
             w = (16 << 26) | ((0 if m == "mfc0" else 4) << 21) | (reg(a[0]) << 16) | (reg(a[1]) << 11)
         elif m in ("bltz", "bgez", "blez", "bgtz"):
@@ -114,8 +119,8 @@ def warn(what):
 def setr(d, e):
     return "" if d == 0 else "R[%d] = %s;" % (d, e)
 
-def stmt(w):
-    """C de uma instrucao que nao e desvio."""
+def stmt(w, pc=None, exe=False):
+    """C de uma instrucao que nao e desvio. exe=True gera chamadas para o runtime v3 (psxrecomp.py)."""
     op = w >> 26
     rs, rt, rd = (w >> 21) & 31, (w >> 16) & 31, (w >> 11) & 31
     sh, fn = (w >> 6) & 31, w & 63
@@ -154,8 +159,12 @@ def stmt(w):
         if fn == 42:  return setr(rd, "(uint32_t)((int32_t)%s < (int32_t)%s)" % (A, B))
         if fn == 43:  return setr(rd, "(uint32_t)(%s < %s)" % (A, B))
         if fn in (12, 13):
+            if exe:
+                return "return ps1_%s(0x%08Xu);" % ("syscall" if fn == 12 else "break", pc)
             warn("syscall/break"); return "return; /* syscall/break */"
-        warn("SPECIAL fn=%d" % fn); return "/* ?? */"
+        warn("SPECIAL fn=%d" % fn)
+        if exe: return "ps1_unimpl(0x%08Xu, 0x%08Xu);" % (pc, w)
+        return "/* ?? */"
     if op in (8, 9):  return setr(rt, "%s + %du" % (A, u32(si)))
     if op == 10:      return setr(rt, "(uint32_t)((int32_t)%s < %d)" % (A, si))
     if op == 11:      return setr(rt, "(uint32_t)(%s < %du)" % (A, u32(si)))
@@ -197,11 +206,20 @@ def stmt(w):
             return "C0[12] = (C0[12] & 0xFFFFFFF0u) | ((C0[12] >> 2) & 0xFu);"
         warn("COP0 rs=%d" % rs); return "/* cop0 */"
     if op in (18, 50, 58):
+        if exe:
+            if op == 50: return "GD[%d] = ps1_r32(%s);" % (rt, off)          # lwc2
+            if op == 58: return "ps1_w32(%s, GD[%d]);" % (off, rt)            # swc2
+            if rs == 0:  return setr(rt, "GD[%d]" % rd)                       # mfc2
+            if rs == 2:  return setr(rt, "GC[%d]" % rd)                       # cfc2
+            if rs == 4:  return "GD[%d] = %s;" % (rd, B)                      # mtc2
+            if rs == 6:  return "GC[%d] = %s;" % (rd, B)                      # ctc2
+            if w & 0x02000000: warn("GTE comando"); return "gte_cmd(0x%08Xu);" % w
         warn("GTE/COP2"); return "/* GTE nao suportado */"
     if op == 40:      return "ps1_w8(%s, (uint8_t)%s);" % (off, B)
     if op == 41:      return "ps1_w16(%s, (uint16_t)%s);" % (off, B)
     if op == 43:      return "ps1_w32(%s, %s);" % (off, B)
     warn("opcode %d" % op)
+    if exe: return "ps1_unimpl(0x%08Xu, 0x%08Xu);" % (pc, w)
     return "/* opcode %d nao suportado */" % op
 
 def is_branch(w):
@@ -360,19 +378,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-# Ganchos de Transição Híbrida Automática
-
-def translate_branch_target(target_address, is_link=False, reg_source=None):
-    if reg_source is not None:
-        if is_link:
-            return f"ps1_cpu_regs.ra = current_pc + 8; ps1_cpu_regs.pc = ps1_cpu_regs.gpr[{reg_source}]; if (ps1_cpu_regs.pc >= 0x80010000 && ps1_cpu_regs.pc <= 0x8009FFFF) {{ execute_recompiled_block(ps1_cpu_regs.pc); }} else {{ ps1_cpu_regs.interpreter_mode = true; return; }}"
-        else:
-            return f"ps1_cpu_regs.pc = ps1_cpu_regs.gpr[{reg_source}]; if (ps1_cpu_regs.pc >= 0x80010000 && ps1_cpu_regs.pc <= 0x8009FFFF) {{ goto *dispatch_table[ps1_cpu_regs.pc & 0xFFFFF]; }} else {{ ps1_cpu_regs.interpreter_mode = true; return; }}"
-    if 0x80010000 <= target_address <= 0x8009FFFF:
-        if is_link: return f"func_{target_address:08X}();"
-        else: return f"goto label_{target_address:08X};"
-    elif 0x800A0000 <= target_address <= 0x801FFFFF:
-        if is_link: return f"ps1_cpu_regs.ra = current_pc + 8; ps1_cpu_regs.pc = {hex(target_address)}; ps1_cpu_regs.interpreter_mode = true; return;"
-        else: return f"ps1_cpu_regs.pc = {hex(target_address)}; ps1_cpu_regs.interpreter_mode = true; return;"
-    else: return f"ps1_trigger_bus_error({hex(target_address)});"
