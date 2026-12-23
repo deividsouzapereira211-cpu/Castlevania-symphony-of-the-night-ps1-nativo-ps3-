@@ -82,10 +82,13 @@ def main():
     tmp = None
     if img.lower().endswith(".ecm"):
         import ecm2bin
-        tmp = tempfile.NamedTemporaryFile(suffix=".bin", delete=False); tmp.close()
-        print("descomprimindo ECM (pode demorar)...")
-        ecm2bin.decode(img, tmp.name)
-        img = tmp.name
+        cached = img[:-4]
+        if os.path.exists(cached):
+            print("usando %s (ja descomprimido)" % cached)
+        else:
+            print("descomprimindo ECM (pode demorar)...")
+            ecm2bin.decode(img, cached)
+        img = cached
     try:
         disc = Disc(img)
         root = struct.unpack_from("<I", disc.pvd, 156 + 2)[0], struct.unpack_from("<I", disc.pvd, 156 + 10)[0]
@@ -98,8 +101,13 @@ def main():
                 continue
             dst = os.path.join(out, path)
             os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+            try:
+                data = disc.read(lba, size)
+            except EOFError:
+                print("   ^ fora da imagem de dados (faixa de audio CD-DA?): pulado")
+                continue
             with open(dst, "wb") as f:
-                f.write(disc.read(lba, size))
+                f.write(data)
             n += 1
         if not listing:
             print("%d arquivo(s) extraidos para %s/" % (n, out))
